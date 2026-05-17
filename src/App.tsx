@@ -35,6 +35,7 @@ import {
   getStoredAuthToken,
   setStoredActiveFarmId,
   setStoredAuthToken,
+  tryRefreshSession,
 } from "./lib/api";
 
 type Page = "today" | "record-feed" | "photos" | "farm-data" | "reports";
@@ -191,7 +192,11 @@ export function App() {
   }
 
   async function hydrateAuthenticatedState() {
-    const token = getStoredAuthToken();
+    let token = getStoredAuthToken();
+    if (!token) {
+      const refreshed = await tryRefreshSession();
+      if (refreshed) token = getStoredAuthToken();
+    }
     if (!token) {
       setUser(null);
       setFarmMemberships([]);
@@ -265,7 +270,11 @@ export function App() {
       const selectedFarmId = session.active_farm_id ?? session.farms[0]?.farm.id ?? "";
       setFarmId(selectedFarmId);
       setAuthPassword("");
-      setAuthNotice("Login successful.");
+      if (session.verification_required) {
+        setAuthNotice("Login successful. Verify your email to unlock protected actions.");
+      } else {
+        setAuthNotice("Login successful.");
+      }
       if (selectedFarmId) {
         await refresh(selectedFarmId);
       } else {
@@ -341,6 +350,7 @@ export function App() {
   }
 
   function logout() {
+    void api.logout().catch(() => undefined);
     clearStoredAuthToken();
     clearStoredActiveFarmId();
     setUser(null);

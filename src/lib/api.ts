@@ -4,17 +4,17 @@ const ACTIVE_FARM_KEY = "farmos.activeFarmId";
 
 export function getStoredAuthToken() {
   if (typeof window === "undefined") return null;
-  return localStorage.getItem(AUTH_TOKEN_KEY);
+  return sessionStorage.getItem(AUTH_TOKEN_KEY);
 }
 
 export function setStoredAuthToken(token: string) {
   if (typeof window === "undefined") return;
-  localStorage.setItem(AUTH_TOKEN_KEY, token);
+  sessionStorage.setItem(AUTH_TOKEN_KEY, token);
 }
 
 export function clearStoredAuthToken() {
   if (typeof window === "undefined") return;
-  localStorage.removeItem(AUTH_TOKEN_KEY);
+  sessionStorage.removeItem(AUTH_TOKEN_KEY);
 }
 
 export function getStoredActiveFarmId() {
@@ -71,6 +71,8 @@ export type AuthSession = {
   active_farm_id: string | null;
   user: UserProfile;
   farms: FarmMembership[];
+  verification_required?: boolean;
+  email_verified?: boolean;
 };
 
 export type OverviewKpis = {
@@ -213,6 +215,8 @@ type RequestOptions = {
   body?: unknown;
 };
 
+let refreshInFlight: Promise<string | null> | null = null;
+
 function normalizeErrorDetail(detail: unknown, status: number): string {
   if (typeof detail === "string" && detail.trim()) return detail;
   if (Array.isArray(detail) && detail.length) {
@@ -225,28 +229,74 @@ function normalizeErrorDetail(detail: unknown, status: number): string {
 }
 
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  const token = getStoredAuthToken();
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-  };
-  if (token) headers.Authorization = `Bearer ${token}`;
+  const shouldSkipRefresh = path.startsWith("/auth/login") || path.startsWith("/auth/register") || path.startsWith("/auth/refresh");
 
-  const response = await fetch(`${API_BASE_URL}${path}`, {
-    method: options.method ?? "GET",
-    headers,
-    body: options.body ? JSON.stringify(options.body) : undefined,
-  });
+  const execute = async (retry: boolean): Promise<T> => {
+    const token = getStoredAuthToken();
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+    };
+    if (token) headers.Authorization = `Bearer ${token}`;
 
-  if (!response.ok) {
-    if (response.status === 401) {
-      clearStoredAuthToken();
-      throw new Error("Your session expired. Please log in again.");
+    const response = await fetch(`${API_BASE_URL}${path}`, {
+      method: options.method ?? "GET",
+      headers,
+      body: options.body ? JSON.stringify(options.body) : undefined,
+      credentials: "include",
+    });
+
+    if (!response.ok) {
+        if (response.status === 401 && !retry && !shouldSkipRefresh) {
+        if (!refreshInFlight) {
+          refreshInFlight = fetch(`${API_BASE_URL}/auth/refresh`, {
+            method: "POST",
+            credentials: "include",
+            headers: { "Content-Type": "application/json" },
+          })
+            .then(async (refreshResponse) => {
+              if (!refreshResponse.ok) return null;
+              const refreshed = (await refreshResponse.json().catch(() => null)) as
+                | { access_token?: string }
+                | null;
+              if (!refreshed?.access_token) return null;
+              setStoredAuthToken(refreshed.access_token);
+              return refreshed.access_token;
+            })
+            .catch(() => null)
+            .finally(() => {
+              refreshInFlight = null;
+            });
+        }
+        const refreshedToken = await refreshInFlight;
+        if (refreshedToken) return execute(true);
+        }
+        if (response.status === 401) {
+          if (shouldSkipRefresh) {
+            const payload = await response.json().catch(() => ({}));
+            throw new Error(normalizeErrorDetail(payload.detail, response.status));
+          }
+          clearStoredAuthToken();
+          throw new Error("Your session expired. Please log in again.");
+        }
+      const payload = await response.json().catch(() => ({}));
+      throw new Error(normalizeErrorDetail(payload.detail, response.status));
     }
-    const payload = await response.json().catch(() => ({}));
-    throw new Error(normalizeErrorDetail(payload.detail, response.status));
-  }
 
-  return response.json() as Promise<T>;
+    return response.json() as Promise<T>;
+  };
+
+  return execute(false);
+}
+
+export async function tryRefreshSession() {
+  try {
+    const refreshed = await request<{ access_token: string; expires_in_minutes: number }>("/auth/refresh", { method: "POST" });
+    setStoredAuthToken(refreshed.access_token);
+    return true;
+  } catch {
+    clearStoredAuthToken();
+    return false;
+  }
 }
 
 export const api = {
@@ -254,6 +304,21 @@ export const api = {
     request<UserProfile>("/auth/register", { method: "POST", body: payload }),
   login: (payload: { email: string; password: string; farm_id?: string | null }) =>
     request<AuthSession>("/auth/login", { method: "POST", body: payload }),
+  refreshSession: () => request<{ access_token: string; token_type: string; expires_in_minutes: number }>("/auth/refresh", { method: "POST" }),
+  logout: () => request<{ status: string }>("/auth/logout", { method: "POST" }),
+  logoutAll: () => request<{ revoked_sessions: number }>("/auth/logout-all", { method: "POST" }),
+  getEmailVerificationStatus: () =>
+    request<{ email: string; verification_required: boolean; is_verified: boolean }>("/auth/email/verify/status"),
+  requestEmailVerification: (payload: { email: string }) =>
+    request<{ email: string; verification_required: boolean; is_verified: boolean }>("/auth/email/verify/request", {
+      method: "POST",
+      body: payload,
+    }),
+  confirmEmailVerification: (payload: { token: string }) =>
+    request<{ email: string; verification_required: boolean; is_verified: boolean }>("/auth/email/verify/confirm", {
+      method: "POST",
+      body: payload,
+    }),
   me: () => request<UserProfile>("/auth/me"),
   listFarms: () => request<FarmMembership[]>("/farms"),
   listFarmDirectory: () => request<FarmDirectoryEntry[]>("/farms/directory"),
